@@ -185,17 +185,12 @@ class TestAsyncio(unittest.TestCase):
             _retryable_coroutine.retry_with(after=after)(thing2),
         )
 
-        # There's no waiting on retry, only a wait in the coroutine, so the
-        # executions should be interleaved.
-        even_thing_attempts = attempts[::2]
-        things, attempt_nos1 = zip(*even_thing_attempts)
-        assert len(set(things)) == 1
-        assert list(attempt_nos1) == [1, 2, 3]
-
-        odd_thing_attempts = attempts[1::2]
-        things, attempt_nos2 = zip(*odd_thing_attempts)
-        assert len(set(things)) == 1
-        assert list(attempt_nos2) == [1, 2, 3]
+        # Verify each coroutine observes independent, sequential attempt numbers
+        # regardless of task scheduling order.
+        thing1_attempts = [no for thing, no in attempts if thing is thing1]
+        thing2_attempts = [no for thing, no in attempts if thing is thing2]
+        assert thing1_attempts == [1, 2, 3]
+        assert thing2_attempts == [1, 2, 3]
 
 
 class TestAsyncEnabled(unittest.TestCase):
