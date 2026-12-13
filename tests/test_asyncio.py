@@ -280,6 +280,38 @@ class TestAsyncEnabled(unittest.TestCase):
         assert await retrying(succeeds) == "ok"
         assert call_count == 1
 
+    @asynctest
+    async def test_enabled_false_aiter_concurrent_tasks_isolated(self) -> None:
+        """Concurrent async-for loops on a disabled AsyncRetrying stay isolated."""
+        retrying = AsyncRetrying(enabled=False, stop=stop_after_attempt(3))
+        gate = asyncio.Event()
+        calls: dict[str, int] = {"failing": 0, "succeeding": 0}
+
+        async def failing_worker() -> None:
+            async for attempt in retrying:
+                with attempt:
+                    calls["failing"] += 1
+                    gate.set()
+                    await asyncio.sleep(0.00001)
+                    raise ValueError("fail")
+
+        async def succeeding_worker() -> str:
+            await gate.wait()
+            async for attempt in retrying:
+                with attempt:
+                    calls["succeeding"] += 1
+                    await asyncio.sleep(0.00001)
+            return "ok"
+
+        res1, res2 = await asyncio.gather(
+            failing_worker(),
+            succeeding_worker(),
+            return_exceptions=True,
+        )
+        assert isinstance(res1, ValueError)
+        assert res2 == "ok"
+        assert calls == {"failing": 1, "succeeding": 1}
+
 
 @unittest.skipIf(not have_trio, "trio not installed")
 class TestTrio(unittest.TestCase):
@@ -566,6 +598,63 @@ class TestContextManager(unittest.TestCase):
             for attempts in AsyncRetrying():
                 with attempts:
                     await _async_function(thing)
+
+    @asynctest
+    async def test_aiter_concurrent_tasks_isolated(self) -> None:
+        """Concurrent async-for loops on the same AsyncRetrying keep isolated state."""
+        retrying = tasyncio.AsyncRetrying(
+            stop=stop_after_attempt(3),
+            wait=wait_fixed(0.00001),
+            reraise=True,
+        )
+        attempts_by_task: dict[str, list[int]] = {"failing": [], "recovering": []}
+
+        async def failing_worker() -> None:
+            async for attempt in retrying:
+                with attempt:
+                    attempts_by_task["failing"].append(attempt.retry_state.attempt_number)
+                    await asyncio.sleep(0.00001)
+                    raise ValueError("still failing")
+
+        async def recovering_worker() -> str:
+            async for attempt in retrying:
+                with attempt:
+                    attempts_by_task["recovering"].append(
+                        attempt.retry_state.attempt_number
+                    )
+                    await asyncio.sleep(0.00001)
+                    if attempt.retry_state.attempt_number < 2:
+                        raise RuntimeError("transient")
+            return "ok"
+
+        res1, res2 = await asyncio.gather(
+            failing_worker(),
+            recovering_worker(),
+            return_exceptions=True,
+        )
+        assert isinstance(res1, ValueError)
+        assert res2 == "ok"
+        assert attempts_by_task["failing"] == [1, 2, 3]
+        assert attempts_by_task["recovering"] == [1, 2]
+
+    @asynctest
+    async def test_aiter_nested_loops_isolated(self) -> None:
+        """Nested async-for loops on the same AsyncRetrying do not clobber state."""
+        retrying = tasyncio.AsyncRetrying(stop=stop_after_attempt(2), reraise=True)
+        outer_attempts: list[int] = []
+        inner_attempts: list[int] = []
+
+        with pytest.raises(ValueError, match="outer"):
+            async for outer in retrying:
+                with outer:
+                    outer_attempts.append(outer.retry_state.attempt_number)
+                    async for inner in retrying:
+                        with inner:
+                            inner_attempts.append(inner.retry_state.attempt_number)
+                    raise ValueError("outer")
+
+        assert outer_attempts == [1, 2]
+        assert inner_attempts == [1, 1]
 
 
 class TestDecoratorWrapper(unittest.TestCase):
