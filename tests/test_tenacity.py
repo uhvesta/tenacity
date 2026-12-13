@@ -18,6 +18,7 @@ import datetime
 import logging
 import pickle
 import re
+import threading
 import time
 import typing
 import unittest
@@ -2101,6 +2102,50 @@ class TestStatistics(unittest.TestCase):
 
         _foobar()
         self.assertEqual(attempts, [1, 2, 3])
+
+    def test_concurrent_threads_statistics_isolated(self) -> None:
+        """Concurrent threads calling @retry must not corrupt or clear each other's statistics."""
+        errors: list[BaseException] = []
+        observed: dict[int, int] = {}
+        observed_lock = threading.Lock()
+
+        @retry(
+            stop=tenacity.stop_after_attempt(5),
+            wait=tenacity.wait_fixed(0),
+            retry=tenacity.retry_if_exception_type(ValueError),
+        )
+        def _flaky_work(worker_id: int, failures_needed: int) -> int:
+            attempt = _flaky_work.statistics["attempt_number"]
+            if attempt <= failures_needed:
+                raise ValueError("not yet")
+            return attempt
+
+        def _run_worker(worker_id: int, failures_needed: int) -> None:
+            try:
+                res = _flaky_work(worker_id, failures_needed)
+                stats_attempt = _flaky_work.statistics["attempt_number"]
+                retry_attempt = _flaky_work.retry.statistics["attempt_number"]
+                assert res == failures_needed + 1
+                assert stats_attempt == failures_needed + 1
+                assert retry_attempt == failures_needed + 1
+                with observed_lock:
+                    observed[worker_id] = stats_attempt
+            except BaseException as exc:  # noqa: BLE001
+                with observed_lock:
+                    errors.append(exc)
+
+        threads = [
+            threading.Thread(target=_run_worker, args=(0, 1)),
+            threading.Thread(target=_run_worker, args=(1, 3)),
+            threading.Thread(target=_run_worker, args=(2, 2)),
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        assert not errors, f"Unexpected thread errors: {errors!r}"
+        assert observed == {0: 2, 1: 4, 2: 3}
 
 
 class TestRetryErrorCallback(unittest.TestCase):

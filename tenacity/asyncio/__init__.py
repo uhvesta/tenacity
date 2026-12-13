@@ -27,6 +27,7 @@ from tenacity import (
     DoSleep,
     RetryCallState,
     RetryError,
+    _LocalStatistics,
     _RetryDecorated,
     _utils,
     after_nothing,
@@ -210,6 +211,7 @@ class AsyncRetrying(BaseRetrying):
     @override
     def wraps(self, fn: t.Callable[P, R]) -> _RetryDecorated[P, R]:
         wrapped = super().wraps(fn)
+        stats_proxy = _LocalStatistics()
         # Ensure wrapper is recognized as a coroutine function.
 
         @functools.wraps(
@@ -221,20 +223,18 @@ class AsyncRetrying(BaseRetrying):
             # Always create a copy to prevent overwriting the local contexts when
             # calling the same wrapped functions multiple times in the same stack
             copy = self.copy()
-            # Reuse the same statistics dict rather than rebinding the attribute
-            # so that the stats stay visible through additional decorators that
-            # copy attributes via functools.wraps (which copies the reference to
-            # this dict into the outer wrapper's __dict__). See issue #519.
-            stats = async_wrapped.statistics  # type: ignore[attr-defined]
-            stats.clear()
-            copy._local.statistics = stats  # noqa: SLF001
+            # Allocate a fresh per-thread/per-task statistics dict in the current
+            # context while keeping async_wrapped.statistics as a stable proxy so
+            # outer functools.wraps decorators keep a live view. See issue #519.
+            stats = stats_proxy.new_invocation()
+            copy._local.set_invocation_statistics(stats)  # noqa: SLF001
             self._local.statistics = stats
             return await copy(fn, *args, **kwargs)  # type: ignore[type-var]
 
         # Preserve attributes
         async_wrapped.retry = self  # type: ignore[attr-defined]
         async_wrapped.retry_with = wrapped.retry_with  # type: ignore[attr-defined]
-        async_wrapped.statistics = {}  # type: ignore[attr-defined]
+        async_wrapped.statistics = stats_proxy  # type: ignore[attr-defined]
 
         return t.cast("_RetryDecorated[P, R]", async_wrapped)
 
