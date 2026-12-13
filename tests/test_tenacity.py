@@ -1216,7 +1216,7 @@ class CapturingHandler(logging.Handler):
 
 
 def current_time_ms() -> int:
-    return round(time.time() * 1000)
+    return round(time.monotonic() * 1000)
 
 
 @retry(
