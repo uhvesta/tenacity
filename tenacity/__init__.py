@@ -15,14 +15,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextvars
 import dataclasses
 import functools
 import sys
-import threading
 import time
 import typing as t
 import warnings
 from abc import ABC, abstractmethod
+from collections.abc import MutableMapping
 from concurrent import futures
 
 from . import _utils
@@ -131,6 +132,129 @@ class IterState:
         self.retry_run_result = False
         self.stop_run_result = False
         self.is_explicit_retry = False
+
+
+class _ContextLocal:
+    """Thread- and async-task-local storage backed by contextvars."""
+
+    __slots__ = ("_iter_state_var", "_prebound_var", "_statistics_var")
+
+    def __init__(self) -> None:
+        self._statistics_var: contextvars.ContextVar[dict[str, t.Any] | None] = (
+            contextvars.ContextVar("tenacity_statistics", default=None)
+        )
+        self._iter_state_var: contextvars.ContextVar[IterState | None] = (
+            contextvars.ContextVar("tenacity_iter_state", default=None)
+        )
+        self._prebound_var: contextvars.ContextVar[bool] = contextvars.ContextVar(
+            "tenacity_prebound", default=False
+        )
+
+    @property
+    def statistics(self) -> dict[str, t.Any]:
+        stats = self._statistics_var.get()
+        if stats is None:
+            stats = {}
+            self._statistics_var.set(stats)
+        return stats
+
+    @statistics.setter
+    def statistics(self, value: dict[str, t.Any]) -> None:
+        self._statistics_var.set(value)
+
+    def set_invocation_statistics(self, stats: dict[str, t.Any]) -> None:
+        self._statistics_var.set(stats)
+        self._prebound_var.set(True)
+
+    def begin_statistics(self) -> dict[str, t.Any]:
+        if self._prebound_var.get():
+            self._prebound_var.set(False)
+            stats = self._statistics_var.get()
+            if stats is not None:
+                stats.clear()
+                return stats
+        stats = {}
+        self._statistics_var.set(stats)
+        return stats
+
+    @property
+    def iter_state(self) -> IterState:
+        state = self._iter_state_var.get()
+        if state is None:
+            state = IterState()
+            self._iter_state_var.set(state)
+        return state
+
+    @iter_state.setter
+    def iter_state(self, value: IterState) -> None:
+        self._iter_state_var.set(value)
+
+
+class _LocalStatistics(MutableMapping[str, t.Any]):
+    """Context-local mapping proxy for wrapped function ``.statistics``.
+
+    Keeps ``wrapped_f.statistics`` as a single stable object (so outer
+    ``functools.wraps`` decorators retain a live view; see issue #519) while
+    isolating each thread and async task's statistics dictionary.
+    """
+
+    __slots__ = ("_var",)
+
+    def __init__(self) -> None:
+        self._var: contextvars.ContextVar[dict[str, t.Any] | None] = (
+            contextvars.ContextVar("tenacity_wrapped_statistics", default=None)
+        )
+
+    def _get_or_create(self) -> dict[str, t.Any]:
+        stats = self._var.get()
+        if stats is None:
+            stats = {}
+            self._var.set(stats)
+        return stats
+
+    def new_invocation(self) -> dict[str, t.Any]:
+        stats: dict[str, t.Any] = {}
+        self._var.set(stats)
+        return stats
+
+    @override
+    def __getitem__(self, key: str) -> t.Any:
+        stats = self._var.get()
+        if stats is None:
+            raise KeyError(key)
+        return stats[key]
+
+    @override
+    def __setitem__(self, key: str, value: t.Any) -> None:
+        self._get_or_create()[key] = value
+
+    @override
+    def __delitem__(self, key: str) -> None:
+        stats = self._var.get()
+        if stats is None:
+            raise KeyError(key)
+        del stats[key]
+
+    @override
+    def __iter__(self) -> t.Iterator[str]:
+        stats = self._var.get()
+        if stats is None:
+            return iter(())
+        return iter(stats)
+
+    @override
+    def __len__(self) -> int:
+        stats = self._var.get()
+        return 0 if stats is None else len(stats)
+
+    def copy(self) -> dict[str, t.Any]:
+        stats = self._var.get()
+        return {} if stats is None else stats.copy()
+
+    @override
+    def __repr__(self) -> str:
+        stats = self._var.get()
+        return repr({} if stats is None else stats)
 
 
 class TryAgain(Exception):
@@ -279,7 +403,7 @@ class BaseRetrying(ABC):
         self.after = after
         self.before_sleep = before_sleep
         self.reraise = reraise
-        self._local = threading.local()
+        self._local = _ContextLocal()
         self.retry_error_cls = retry_error_cls
         self.retry_error_callback = retry_error_callback
         self._name = name
@@ -322,12 +446,12 @@ class BaseRetrying(ABC):
 
     # No @override: object.__getstate__ only exists from Python 3.11 on.
     def __getstate__(self) -> dict[str, t.Any]:
-        # Exclude threading.local which cannot be pickled
+        # Exclude _local (ContextVars cannot be pickled)
         return {k: v for k, v in self.__dict__.items() if k != "_local"}
 
     def __setstate__(self, state: dict[str, t.Any]) -> None:
         self.__dict__.update(state)
-        self._local = threading.local()
+        self._local = _ContextLocal()
 
     @override
     def __str__(self) -> str:
@@ -368,21 +492,18 @@ class BaseRetrying(ABC):
                   future we may provide a way to aggregate the various
                   statistics from each thread).
         """
-        if not hasattr(self._local, "statistics"):
-            self._local.statistics = t.cast("dict[str, t.Any]", {})
-        return self._local.statistics  # type: ignore[no-any-return]
+        return self._local.statistics
 
     @property
     def iter_state(self) -> IterState:
-        if not hasattr(self._local, "iter_state"):
-            self._local.iter_state = IterState()
-        return self._local.iter_state  # type: ignore[no-any-return]
+        return self._local.iter_state
 
     def wraps(self, f: t.Callable[P, R]) -> "_RetryDecorated[P, R]":
         """Wrap a function for retrying.
 
         :param f: A function to wrap for retrying.
         """
+        stats_proxy = _LocalStatistics()
 
         @functools.wraps(
             f, functools.WRAPPER_ASSIGNMENTS + ("__defaults__", "__kwdefaults__")
@@ -393,13 +514,11 @@ class BaseRetrying(ABC):
             # Always create a copy to prevent overwriting the local contexts when
             # calling the same wrapped functions multiple times in the same stack
             copy = self.copy()
-            # Reuse the same statistics dict rather than rebinding the attribute
-            # so that the stats stay visible through additional decorators that
-            # copy attributes via functools.wraps (which copies the reference to
-            # this dict into the outer wrapper's __dict__). See issue #519.
-            stats = wrapped_f.statistics  # type: ignore[attr-defined]
-            stats.clear()
-            copy._local.statistics = stats  # noqa: SLF001
+            # Allocate a fresh per-thread/per-task statistics dict in the current
+            # context while keeping wrapped_f.statistics as a stable proxy so
+            # outer functools.wraps decorators keep a live view. See issue #519.
+            stats = stats_proxy.new_invocation()
+            copy._local.set_invocation_statistics(stats)  # noqa: SLF001
             self._local.statistics = stats
             return copy(f, *args, **kw)
 
@@ -409,16 +528,17 @@ class BaseRetrying(ABC):
         # Preserve attributes
         wrapped_f.retry = self  # type: ignore[attr-defined]
         wrapped_f.retry_with = retry_with  # type: ignore[attr-defined]
-        wrapped_f.statistics = {}  # type: ignore[attr-defined]
+        wrapped_f.statistics = stats_proxy  # type: ignore[attr-defined]
 
         return t.cast("_RetryDecorated[P, R]", wrapped_f)
 
     def begin(self) -> None:
-        self.statistics.clear()
-        self.statistics["start_time"] = time.monotonic()
-        self.statistics["attempt_number"] = 1
-        self.statistics["idle_for"] = 0
-        self.statistics["delay_since_first_attempt"] = 0
+        self._local.iter_state = IterState()
+        stats = self._local.begin_statistics()
+        stats["start_time"] = time.monotonic()
+        stats["attempt_number"] = 1
+        stats["idle_for"] = 0
+        stats["delay_since_first_attempt"] = 0
 
     def _add_action_func(self, fn: t.Callable[..., t.Any]) -> None:
         self.iter_state.actions.append(fn)

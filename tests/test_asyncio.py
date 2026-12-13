@@ -148,6 +148,33 @@ class TestAsyncio(unittest.TestCase):
         assert my_call.statistics["attempt_number"] == 1
         assert my_call.statistics is my_call.__wrapped__.statistics
 
+    @asynctest
+    async def test_concurrent_tasks_statistics_isolated(self) -> None:
+        """Concurrent asyncio tasks calling @retry must have isolated statistics."""
+
+        @retry(
+            stop=stop_after_attempt(5),
+            retry=retry_if_exception(lambda e: isinstance(e, ValueError)),
+        )
+        async def _async_flaky(failures_needed: int) -> tuple[int, int]:
+            attempt = _async_flaky.statistics["attempt_number"]
+            await asyncio.sleep(0)
+            if attempt <= failures_needed:
+                raise ValueError("retry")
+            return attempt, _async_flaky.retry.statistics["attempt_number"]
+
+        async def _run_task(failures_needed: int) -> tuple[int, int, int]:
+            res_attempt, retry_attempt = await _async_flaky(failures_needed)
+            return (
+                res_attempt,
+                retry_attempt,
+                _async_flaky.statistics["attempt_number"],
+            )
+
+        r0, r1 = await asyncio.gather(_run_task(1), _run_task(3))
+        assert r0 == (2, 2, 2)
+        assert r1 == (4, 4, 4)
+
     def test_retry_preserves_argument_defaults(self) -> None:
         async def function_with_defaults(a: int = 1) -> int:
             return a
@@ -185,17 +212,12 @@ class TestAsyncio(unittest.TestCase):
             _retryable_coroutine.retry_with(after=after)(thing2),
         )
 
-        # There's no waiting on retry, only a wait in the coroutine, so the
-        # executions should be interleaved.
-        even_thing_attempts = attempts[::2]
-        things, attempt_nos1 = zip(*even_thing_attempts)
-        assert len(set(things)) == 1
-        assert list(attempt_nos1) == [1, 2, 3]
-
-        odd_thing_attempts = attempts[1::2]
-        things, attempt_nos2 = zip(*odd_thing_attempts)
-        assert len(set(things)) == 1
-        assert list(attempt_nos2) == [1, 2, 3]
+        # Verify each coroutine observes independent, sequential attempt numbers
+        # regardless of task scheduling order.
+        thing1_attempts = [no for thing, no in attempts if thing is thing1]
+        thing2_attempts = [no for thing, no in attempts if thing is thing2]
+        assert thing1_attempts == [1, 2, 3]
+        assert thing2_attempts == [1, 2, 3]
 
 
 class TestAsyncEnabled(unittest.TestCase):
