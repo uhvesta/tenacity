@@ -175,37 +175,28 @@ class AsyncRetrying(BaseRetrying):
     def __iter__(self) -> t.Generator[AttemptManager, None, None]:
         raise TypeError("AsyncRetrying object is not iterable")
 
-    def __aiter__(self) -> "AsyncRetrying":
+    async def __aiter__(self) -> t.AsyncGenerator[AttemptManager, None]:
         if not self.enabled:
-            self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-            self._disabled_iter_done = False
-            return self
+            retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
+            yield AttemptManager(retry_state=retry_state)
+            if retry_state.outcome is not None and retry_state.outcome.failed:
+                raise retry_state.outcome.exception()  # type: ignore[misc]
+            return
 
         self.begin()
-        self._retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
-        return self
 
-    async def __anext__(self) -> AttemptManager:
-        if not self.enabled:
-            if self._disabled_iter_done:
-                outcome = self._retry_state.outcome
-                if outcome is not None and outcome.failed:
-                    raise outcome.exception()  # type: ignore[misc]
-                raise StopAsyncIteration
-            self._disabled_iter_done = True
-            return AttemptManager(retry_state=self._retry_state)
-
+        retry_state = RetryCallState(self, fn=None, args=(), kwargs={})
         while True:
-            do = await self.iter(retry_state=self._retry_state)
+            do = await self.iter(retry_state=retry_state)
             if do is None:
-                raise StopAsyncIteration
+                break
             if isinstance(do, DoAttempt):
-                return AttemptManager(retry_state=self._retry_state)
-            if isinstance(do, DoSleep):
-                self._retry_state.prepare_for_next_attempt()
+                yield AttemptManager(retry_state=retry_state)
+            elif isinstance(do, DoSleep):
+                retry_state.prepare_for_next_attempt()
                 await self.sleep(do)  # type: ignore[misc]
             else:
-                raise StopAsyncIteration
+                break
 
     @override
     def wraps(self, fn: t.Callable[P, R]) -> _RetryDecorated[P, R]:
